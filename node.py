@@ -19,6 +19,8 @@ class Node:
         self.lamport = 0
         self.messages = []
         self.vc = {}
+        self.seen = {}
+        self.pending = []
         self.outbox = {peer: queue.Queue() for peer in PEERS}
         self.sent = {peer: 0 for peer in PEERS}
         self.received = {peer: 0 for peer in PEERS}
@@ -64,7 +66,8 @@ class Node:
                 return 409
             kind, payload = item["kind"], item["payload"]
             if kind == "chat":
-                self.deliver(payload)
+                self.pending.append(payload)
+                self.deliver_ready()
             else:
                 return 400
             self.received[source] = seq
@@ -75,8 +78,11 @@ class Node:
             self.lamport += 1
             self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
             message = {"text": text, "from": NODE_ID, "lamport": self.lamport, "vc": self.vc.copy()}
+            dependencies = self.seen.copy()
             self.messages.append(message)
-            self.broadcast("chat", message)
+            self.seen[NODE_ID] = self.seen.get(NODE_ID, 0) + 1
+            self.broadcast("chat", {"message": message, "seen": dependencies})
+            self.deliver_ready()
             return {"ok": True}
 
     def deliver(self, message):
@@ -85,6 +91,20 @@ class Node:
             self.vc[peer] = max(self.vc.get(peer, 0), count)
         self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
         self.messages.append(message)
+        source = message["from"]
+        self.seen[source] = self.seen.get(source, 0) + 1
+
+    # Show messages only after all their causal dependencies have arrived.
+    def deliver_ready(self):
+        while True:
+            for i, item in enumerate(self.pending):
+                if all(self.seen.get(peer, 0) >= count
+                       for peer, count in item["seen"].items()):
+                    self.pending.pop(i)
+                    self.deliver(item["message"])
+                    break
+            else:
+                return
 
 
 node = Node()
