@@ -21,6 +21,8 @@ class Node:
         self.vc = {}
         self.seen = {}
         self.pending = []
+        self.store = {}
+        self.write_counts = {}
         self.outbox = {peer: queue.Queue() for peer in PEERS}
         self.sent = {peer: 0 for peer in PEERS}
         self.received = {peer: 0 for peer in PEERS}
@@ -68,6 +70,8 @@ class Node:
             if kind == "chat":
                 self.pending.append(payload)
                 self.deliver_ready()
+            elif kind == "version":
+                self.add_version(payload["key"], payload["version"])
             else:
                 return 400
             self.received[source] = seq
@@ -106,6 +110,30 @@ class Node:
             else:
                 return
 
+    # Vector clocks for the store count writes, not chat events.
+    @staticmethod
+    def clock_le(a, b):
+        return all(count <= b.get(peer, 0) for peer, count in a.items())
+
+    def add_version(self, key, version):
+        versions = self.store.get(key, [])
+        vc = version["vc"]
+        if any(self.clock_le(vc, old["vc"]) for old in versions):
+            return
+        self.store[key] = [old for old in versions
+                           if not self.clock_le(old["vc"], vc)] + [version]
+
+    def put(self, key, value, context):
+        with self.lock:
+            vc = dict(context)
+            count = max(self.write_counts.get(key, 0), vc.get(NODE_ID, 0)) + 1
+            self.write_counts[key] = count
+            vc[NODE_ID] = count
+            version = {"value": value, "vc": vc}
+            self.add_version(key, version)
+            self.broadcast("version", {"key": key, "version": version})
+            return {"ok": True}
+
 
 node = Node()
 
@@ -131,6 +159,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"node": NODE_ID})
             if self.path == "/log":
                 return self.reply(200, {"messages": node.messages})
+            if self.path.startswith("/kv/"):
+                key = unquote(self.path[4:])
+                return self.reply(200, {"versions": node.store.get(key, [])})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -146,6 +177,13 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            try:
+                body = self.body()
+                key = unquote(self.path[4:])
+                return self.reply(200, node.put(key, body["value"], body.get("context", {})))
+            except (KeyError, TypeError, ValueError):
+                return self.reply(400, {"error": "invalid request"})
         self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
