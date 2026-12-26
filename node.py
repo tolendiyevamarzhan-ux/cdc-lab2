@@ -18,6 +18,7 @@ class Node:
         self.lock = threading.RLock()
         self.lamport = 0
         self.messages = []
+        self.vc = {}
         self.outbox = {peer: queue.Queue() for peer in PEERS}
         self.sent = {peer: 0 for peer in PEERS}
         self.received = {peer: 0 for peer in PEERS}
@@ -72,13 +73,17 @@ class Node:
     def say(self, text):
         with self.lock:
             self.lamport += 1
-            message = {"text": text, "from": NODE_ID, "lamport": self.lamport}
+            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
+            message = {"text": text, "from": NODE_ID, "lamport": self.lamport, "vc": self.vc.copy()}
             self.messages.append(message)
             self.broadcast("chat", message)
             return {"ok": True}
 
     def deliver(self, message):
         self.lamport = max(self.lamport, message["lamport"]) + 1
+        for peer, count in message["vc"].items():
+            self.vc[peer] = max(self.vc.get(peer, 0), count)
+        self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
         self.messages.append(message)
 
 
