@@ -23,6 +23,8 @@ class Node:
         self.pending = []
         self.store = {}
         self.write_counts = {}
+        self.balance = 1000
+        self.snapshots = {}
         self.outbox = {peer: queue.Queue() for peer in PEERS}
         self.sent = {peer: 0 for peer in PEERS}
         self.received = {peer: 0 for peer in PEERS}
@@ -72,6 +74,14 @@ class Node:
                 self.deliver_ready()
             elif kind == "version":
                 self.add_version(payload["key"], payload["version"])
+            elif kind == "money":
+                amount = payload["amount"]
+                for snapshot in self.snapshots.values():
+                    if source in snapshot["open"]:
+                        snapshot["in_flight"][source].append(amount)
+                self.balance += amount
+            elif kind == "marker":
+                self.record_snapshot(payload["id"], source)
             else:
                 return 400
             self.received[source] = seq
@@ -134,6 +144,33 @@ class Node:
             self.broadcast("version", {"key": key, "version": version})
             return {"ok": True}
 
+    # FIFO channels ensure that a marker separates pre- and post-snapshot money.
+    def record_snapshot(self, sid, source=None):
+        if sid not in self.snapshots:
+            self.snapshots[sid] = {
+                "balance": self.balance,
+                "in_flight": {peer: [] for peer in PEERS},
+                "open": set(PEERS),
+            }
+            self.broadcast("marker", {"id": sid})
+        if source is not None:
+            self.snapshots[sid]["open"].discard(source)
+
+    def start_snapshot(self):
+        with self.lock:
+            sid = uuid.uuid4().hex
+            self.record_snapshot(sid)
+            return {"id": sid}
+
+    def transfer(self, target, amount):
+        with self.lock:
+            if (target not in PEERS or type(amount) is not int
+                    or amount <= 0 or amount > self.balance):
+                return 400, {"error": "invalid transfer"}
+            self.balance -= amount
+            self.send(target, "money", {"amount": amount})
+            return 200, {"ok": True}
+
 
 node = Node()
 
@@ -162,6 +199,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith("/kv/"):
                 key = unquote(self.path[4:])
                 return self.reply(200, {"versions": node.store.get(key, [])})
+            if self.path == "/balance":
+                return self.reply(200, {"balance": node.balance})
+            if self.path.startswith("/snapshot/"):
+                sid = self.path.split("/", 2)[2]
+                snapshot = node.snapshots.get(sid)
+                if snapshot is not None:
+                    return self.reply(200, {"done": not snapshot["open"],
+                                            "balance": snapshot["balance"],
+                                            "in_flight": snapshot["in_flight"]})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -172,6 +218,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/internal":
                 status = node.receive(body)
                 return self.reply(status, {"ok": status == 200})
+            if self.path == "/transfer":
+                status, result = node.transfer(body["to"], body["amount"])
+                return self.reply(status, result)
+            if self.path == "/snapshot":
+                return self.reply(200, node.start_snapshot())
         except (KeyError, TypeError, ValueError):
             return self.reply(400, {"error": "invalid request"})
         self.reply(404, {"error": "not found"})
