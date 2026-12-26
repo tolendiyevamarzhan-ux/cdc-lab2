@@ -1,10 +1,88 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""Lab 2: reliable messaging and logical clocks."""
 import json
 import os
+import queue
+import threading
+import time
+import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = {p.split(":", 1)[0]: p for p in os.environ["PEERS"].split(",") if p}
+
+
+class Node:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.lamport = 0
+        self.messages = []
+        self.outbox = {peer: queue.Queue() for peer in PEERS}
+        self.sent = {peer: 0 for peer in PEERS}
+        self.received = {peer: 0 for peer in PEERS}
+        for peer in PEERS:
+            threading.Thread(target=self.sender, args=(peer,), daemon=True).start()
+
+    # One FIFO queue per destination. All callers hold the state lock.
+    def send(self, peer, kind, payload):
+        self.sent[peer] += 1
+        self.outbox[peer].put({"source": NODE_ID, "seq": self.sent[peer],
+                              "kind": kind, "payload": payload})
+
+    def broadcast(self, kind, payload):
+        for peer in PEERS:
+            self.send(peer, kind, payload)
+
+    def sender(self, peer):
+        while True:
+            item = self.outbox[peer].get()
+            data = json.dumps(item).encode()
+            while True:
+                try:
+                    request = urllib.request.Request(
+                        f"http://{PEERS[peer]}/internal", data=data,
+                        headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(request, timeout=1) as response:
+                        if response.status == 200:
+                            response.read()
+                            break
+                except (OSError, ValueError):
+                    pass
+                time.sleep(0.15)
+            self.outbox[peer].task_done()
+
+    def receive(self, item):
+        with self.lock:
+            source, seq = item["source"], item["seq"]
+            if source not in self.received:
+                return 400
+            if seq <= self.received[source]:
+                return 200  # Retry of an item already processed.
+            if seq != self.received[source] + 1:
+                return 409
+            kind, payload = item["kind"], item["payload"]
+            if kind == "chat":
+                self.deliver(payload)
+            else:
+                return 400
+            self.received[source] = seq
+            return 200
+
+    def say(self, text):
+        with self.lock:
+            self.lamport += 1
+            message = {"text": text, "from": NODE_ID, "lamport": self.lamport}
+            self.messages.append(message)
+            self.broadcast("chat", message)
+            return {"ok": True}
+
+    def deliver(self, message):
+        self.lamport = max(self.lamport, message["lamport"]) + 1
+        self.messages.append(message)
+
+
+node = Node()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -14,24 +92,40 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
     def do_GET(self):
-        if self.path == "/health":
-            return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        with node.lock:
+            if self.path == "/health":
+                return self.reply(200, {"node": NODE_ID})
+            if self.path == "/log":
+                return self.reply(200, {"messages": node.messages})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        try:
+            body = self.body()
+            if self.path == "/say":
+                return self.reply(200, node.say(body["text"]))
+            if self.path == "/internal":
+                status = node.receive(body)
+                return self.reply(status, {"ok": status == 200})
+        except (KeyError, TypeError, ValueError):
+            return self.reply(400, {"error": "invalid request"})
+        self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
